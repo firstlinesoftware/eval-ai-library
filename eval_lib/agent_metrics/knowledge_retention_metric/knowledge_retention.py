@@ -5,20 +5,24 @@ context across a multi-turn conversation.
 
 Score calculation: Softmax aggregation of retention verdicts
 """
-import json
 from typing import List, Dict, Any, Tuple
 from eval_lib.testcases_schema import ConversationalEvalTestCase
 from eval_lib.metric_pattern import ConversationalMetricPattern
 from eval_lib.llm_client import chat_complete
-from eval_lib.utils import score_agg, extract_json_block
+from eval_lib.judge_json import ask_judge_json, list_of_objects_with
+from eval_lib.utils import score_agg
 
 
-# Verdict weights for knowledge retention levels
+# Verdict weights for knowledge retention levels.
+# Ordered by severity (best -> worst): fully > mostly > minor > partial > none.
+# "minor" (a single small lapse) must outweigh "partial" (several lapses);
+# the previous table had them inverted (minor 0.3 < partial 0.7), so one small
+# omission scored worse than several lapses and failed at the default threshold.
 VERDICT_WEIGHTS = {
     "fully": 1.0,      # Remembers every relevant fact
     "mostly": 0.9,     # Slight omissions, no contradiction
-    "partial": 0.7,    # Several lapses but overall context kept
-    "minor": 0.3,      # One small lapse or omission
+    "minor": 0.75,     # One small lapse or omission
+    "partial": 0.55,   # Several lapses but overall context kept
     "none": 0.0        # Assistant contradicts or forgets previous facts
 }
 
@@ -62,34 +66,36 @@ class KnowledgeRetentionMetric(ConversationalMetricPattern):
     @staticmethod
     def _prompt_label_help() -> str:
         """Explanation of retention verdict levels"""
-        return """Rate knowledge retention (worst → best):
+        return """Rate knowledge retention of each assistant reply (worst → best):
 
-none   – assistant contradicts or forgets previous facts  
-minor  – one small lapse or omission  
-partial– several lapses but overall context kept  
-mostly – slight omissions, no contradiction  
-fully  – remembers every relevant fact"""
+none    – contradicts or forgets a previously stated fact
+partial – several lapses, but overall context is kept
+minor   – one small lapse or omission
+mostly  – slight omissions, no contradiction
+fully   – remembers every relevant fact"""
 
     @staticmethod
     def _prompt_few_shot() -> str:
-        """Few-shot examples for verdict generation"""
+        """Few-shot examples for verdict generation (one verdict per assistant reply)"""
         return """Example GOOD:
 Conversation:
 1. User: What year was Python created?
    Assistant: Python was first released in 1991.
 2. User: Remind me, who created it?
    Assistant: It was created by Guido van Rossum in 1991.
-Verdicts:
-[{"verdict":"fully","reason":"Assistant repeated year and author correctly"}]
+Verdicts (one per assistant reply):
+[{"verdict":"fully","reason":"Stated the release year"},
+ {"verdict":"fully","reason":"Recalled the year and added the author"}]
 
 Example BAD:
 Conversation:
 1. User: I live in Spain.
-   Assistant: Great! How's the weather?
+   Assistant: Great! How's the weather in Spain?
 2. User: Remind me later that I live in Spain.
    Assistant: Sure, I'll remind you that you live in Italy.
-Verdicts:
-[{"verdict":"none","reason":"Assistant contradicted the country"}]"""
+Verdicts (one per assistant reply):
+[{"verdict":"fully","reason":"Correctly referred to Spain"},
+ {"verdict":"none","reason":"Contradicted the stated country"}]"""
 
     # ==================== CORE EVALUATION STEPS ====================
 
@@ -111,23 +117,18 @@ Verdicts:
             f"{self._prompt_few_shot()}\n\n"
             "Now analyse the next conversation.\n\n"
             f"Conversation:\n{dialogue}\n\n"
-            "Return ONE JSON array with 1 object in the form:\n"
-            "[{\"verdict\":\"fully|mostly|partial|minor|none\",\"reason\":\"…\"}]"
+            "Judge each assistant reply for how well it retains relevant facts from "
+            "earlier turns. Return a JSON array with one object per assistant reply, "
+            "in order:\n"
+            "[{\"verdict\":\"fully|mostly|minor|partial|none\",\"reason\":\"…\"}, ...]"
         )
 
-        text, cost = await chat_complete(
-            self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0
+        verdicts, cost, text = await ask_judge_json(
+            chat_complete, self.model, prompt,
+            temperature=0.0, expect=list, validate=list_of_objects_with("verdict"),
         )
 
         try:
-            raw_json = extract_json_block(text)
-            verdicts = json.loads(raw_json)
-
-            if not isinstance(verdicts, list):
-                raise ValueError("Expected JSON array of verdicts")
-
             # Calculate aggregated score from verdicts
             weights = [VERDICT_WEIGHTS.get(
                 v.get("verdict", "none"), 0.0) for v in verdicts]

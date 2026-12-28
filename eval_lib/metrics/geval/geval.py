@@ -13,6 +13,8 @@ from collections import Counter
 from eval_lib.metric_pattern import MetricPattern
 from eval_lib.testcases_schema import EvalTestCase
 from eval_lib.llm_client import chat_complete
+from eval_lib.judge_json import ask_judge_json, object_with
+from eval_lib.utils import extract_json_block
 
 
 class GEval(MetricPattern):
@@ -156,9 +158,9 @@ JSON:"""
         """Extract float score from LLM response (0.0-1.0 range)"""
         text = text.strip()
 
-        # Try JSON parsing first
+        # Try JSON parsing first (tolerant of markdown-fenced / wrapped JSON)
         try:
-            data = json.loads(text)
+            data = json.loads(extract_json_block(text))
             if "score" in data:
                 score = float(data["score"])
                 if 0.0 <= score <= 1.0:
@@ -246,19 +248,12 @@ JSON:"""
                 )
 
             steps_prompt = self._prompt_generate_steps(self.criteria)
-            steps_text, step_cost = await chat_complete(
-                self.model,
-                messages=[{"role": "user", "content": steps_prompt}],
-                temperature=0.0
+            parsed_steps, step_cost, _ = await ask_judge_json(
+                chat_complete, self.model, steps_prompt,
+                temperature=0.0, expect=dict, validate=object_with("steps"),
             )
-            total_cost += step_cost or 0.0
-
-            try:
-                parsed_steps = json.loads(steps_text)
-                self.evaluation_steps = parsed_steps["steps"]
-            except Exception as e:
-                raise RuntimeError(
-                    f"Failed to parse evaluation steps: {e}\n{steps_text}")
+            total_cost += step_cost
+            self.evaluation_steps = parsed_steps["steps"]
 
         # Step 2: Generate evaluation prompt with CoT
         eval_prompt = self._prompt_evaluate(
@@ -284,7 +279,7 @@ JSON:"""
 
         # Parse reason
         try:
-            reason_data = json.loads(reason_text)
+            reason_data = json.loads(extract_json_block(reason_text))
             reason = reason_data.get("reason", reason_text)
         except:
             reason = reason_text.strip()

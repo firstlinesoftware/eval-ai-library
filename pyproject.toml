@@ -1,6 +1,6 @@
 [project]
 name = "eval-ai-library"
-version = "0.4.39"
+version = "0.8.6"
 description = "Comprehensive AI Model Evaluation Framework with support for multiple LLM providers"
 readme = "README.md"
 authors = [
@@ -11,6 +11,9 @@ requires-python = ">=3.9"
 
 dependencies = [
     # Core LLM providers
+    # Unified LLM router (30+ providers). Pinned exactly: LiteLLM ships almost
+    # daily with occasional regressions.
+    "litellm==1.102.0",
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "google-genai>=0.2.0",
@@ -45,6 +48,14 @@ dependencies = [
 
     # Tracing dependencies
     "aiohttp>=3.8.0",
+
+    # Deterministic metrics (JSON schema, language detection, stemming)
+    "jsonschema>=4.0.0",
+    "langdetect>=1.0.9",
+    "snowballstemmer>=2.2.0",
+
+    # Embedding-based metrics (semantic similarity, reference match)
+    "sentence-transformers>=2.0.0",
 ]
 
 [project.optional-dependencies]
