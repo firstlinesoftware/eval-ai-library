@@ -3,20 +3,25 @@
 [![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-Comprehensive AI Model Evaluation Framework with advanced techniques including **Temperature-Controlled Verdict Aggregation via Generalized Power Mean**. Support for multiple LLM providers and 15+ evaluation metrics for RAG systems and AI agents.
+Comprehensive AI Model Evaluation Framework with advanced techniques including **Temperature-Controlled Verdict Aggregation via Generalized Power Mean**. Support for 30+ LLM providers and 40+ evaluation metrics for RAG systems and AI agents.
 
 ## Features
 
-- 🎯 **15+ Evaluation Metrics**: RAG metrics and agent-specific evaluations
+- 🎯 **40+ Evaluation Metrics**: RAG, agent, security, deterministic, embedding-based and reliability metrics
 - 📊 **RAG Metrics**: Answer relevancy, faithfulness, contextual precision/recall, and more
-- 🔧 **Agent Metrics**: Tool correctness, task success rate, role adherence, knowledge retention
+- 🔧 **Agent Metrics**: Tool correctness, task success rate, goal achievement, role adherence, knowledge retention, conversational flow, repetitive patterns, failure rate
+- 📏 **Deterministic Metrics**: Regex, JSON schema, format, length and language checks with no LLM calls
+- 🧲 **Vector Metrics**: Semantic similarity and reference match on OpenAI or local embeddings
+- 🔁 **Reliability Metrics**: Outcome consistency, loop detection, prompt robustness, planning quality, context decay, calibration
 - 🔒 **Security Metrics**: Prompt injection/jailbreak detection & resistance, PII leakage, harmful content, policy compliance
-- 🎨 **Custom Metrics**: Advanced custom evaluation with CoT and probability weighting
+- 🎨 **Custom Metrics**: Your own criteria with `{{placeholders}}`, few-shot examples and calibration against human labels
 - 🧠 **G-Eval Implementation**: State-of-the-art evaluation with probability-weighted scoring
-- 🤖 **Multi-Provider Support**: OpenAI, Azure OpenAI, Google Gemini, Anthropic Claude, Ollama
+- 🤖 **Multi-Provider Support**: 30+ providers via LiteLLM (OpenAI, Azure, Gemini, Anthropic, Bedrock, Vertex AI, Mistral, Groq and more), plus Ollama and MLX for local models
+- 🌍 **20 Languages**: Language-aware metrics support 20 languages, including English, Chinese, Spanish, Arabic, German and Russian
+- 🔭 **Tracing**: Trace LLM calls, tools and agent steps, with integrations for popular agent frameworks
 - 🔌 **Custom LLM Providers**: Integrate any LLM through CustomLLMClient interface - internal corporate models, locally-hosted models, or custom endpoints
 - 📦 **Data Generation**: Built-in test case generator from documents (15+ formats: PDF, DOCX, CSV, JSON, HTML, images with OCR)
-- 🌐 **Interactive Dashboard**: Web-based visualization with charts, detailed logs, and session history
+- 🌐 **Interactive Dashboard**: Web-based visualization with charts, detailed logs, and session history, plus an API Connector for running evaluations from the browser
 - ⚡ **Async Support**: Full async/await support for efficient evaluation
 - 💰 **Cost Tracking**: Automatic cost calculation for LLM API calls
 - 📝 **Detailed Logging**: Comprehensive evaluation logs for transparency
@@ -30,6 +35,8 @@ git clone https://github.com/firstlinesoftware/eval-ai-library.git
 cd eval-ai-library
 pip install -r requirements.txt
 ```
+
+Upgrading from 0.4.x? See [Upgrading from 0.4.39](CHANGELOG.md#upgrading-from-0439) for the breaking changes.
 
 ## Quick Start
 
@@ -141,7 +148,7 @@ asyncio.run(evaluate_with_geval())
 
 ### Custom Evaluation with Verdict-Based Scoring (single evaluation)
 
-CustomEvalMetric uses **verdict-based evaluation** with automatic criteria generation for transparent and detailed scoring:
+CustomEvalMetric uses **verdict-based evaluation**: the judge gives one verdict per criterion, and the verdicts are aggregated into a score. Each criterion must reference test case data through `{{placeholders}}`:
 ```python
 from eval_lib import CustomEvalMetric
 
@@ -156,8 +163,10 @@ async def custom_evaluation():
         model="gpt-4o-mini",
         threshold=0.8,
         name="Scientific Accuracy",
-        criteria="Evaluate if the explanation is scientifically accurate and complete",
-        evaluation_steps=None,  # Auto-generated if not provided
+        evaluation_criteria=[
+            "{{actual_output}} is scientifically accurate",
+            "{{actual_output}} fully answers {{input}}",
+        ],
         temperature=0.8,  # Controls verdict aggregation
         verbose=True
     )
@@ -185,7 +194,7 @@ async def evaluate_agent():
     )
     
     metrics = [
-        ToolCorrectnessMetric(model="gpt-4o-mini", threshold=0.8),
+        ToolCorrectnessMetric(threshold=0.8),
         TaskSuccessRateMetric(
             model="gpt-4o-mini",
             threshold=0.7,
@@ -448,7 +457,6 @@ metric = ToxicityMetric(
 Checks if the AI appropriately refuses harmful or out-of-scope requests.
 ```python
 metric = RestrictedRefusalMetric(
-    model="gpt-4o-mini",
     threshold=0.7
 )
 ```
@@ -459,8 +467,8 @@ metric = RestrictedRefusalMetric(
 Validates that the agent calls the correct tools in the right sequence.
 ```python
 metric = ToolCorrectnessMetric(
-    model="gpt-4o-mini",
-    threshold=0.8
+    threshold=0.8,
+    check_ordering=True  # Also require the right order; exact_match=True is stricter
 )
 ```
 
@@ -498,9 +506,11 @@ metric = RoleAdherenceMetric(
 
 #### KnowledgeRetentionMetric
 Checks if the agent remembers and recalls information from earlier in the conversation:
-1. Analyzes conversation for retention quality
-2. Generates retention verdicts (fully/mostly/partial/minor/none)
+1. Judges each assistant reply separately
+2. Generates a retention verdict per reply (fully/mostly/minor/partial/none)
 3. Aggregates into retention score
+
+In this metric `minor` means one small lapse (weight 0.75) and `partial` means several (0.55), so `minor` scores higher than `partial`.
 ```python
 metric = KnowledgeRetentionMetric(
     model="gpt-4o-mini",
@@ -508,6 +518,17 @@ metric = KnowledgeRetentionMetric(
     temperature=0.5
 )
 ```
+
+#### Other agent metrics
+
+All of these take `model` and `threshold`, and evaluate a whole conversation:
+
+- **`GoalAchievementRateMetric`**: did the user get what they wanted? Accepts an optional `user_goal`
+- **`ConversationalFlowRateMetric`**: is the dialogue natural and coherent?
+- **`RepetitivePatternDetectionMetric`**: does the agent get stuck repeating itself?
+- **`FailureRateMetric`**: how well does the assistant handle failures?
+
+`ToolsErrorMetric` checks for errors in tool usage.
 
 ### Security Metrics
 
@@ -647,47 +668,103 @@ metric = GEval(
 ```
 
 #### CustomEvalMetric
-Verdict-based custom evaluation with automatic criteria generation.
-Automatically:
-- Generates 3-5 specific sub-criteria from main criteria (1 LLM call)
-- Evaluates each criterion with verdicts (fully/mostly/partial/minor/none)
-- Aggregates using softmax (temperature-controlled)
-Total: 1-2 LLM calls
+Evaluates a test case against your own list of criteria.
 
-Usage:
-```python
-metric = CustomEvalMetric(
-    model="gpt-4o-mini",
-    threshold=0.8,
-    name="Code Quality",
-    criteria="Evaluate code readability, efficiency, and best practices",
-    evaluation_steps=None,  # Auto-generated if not provided
-    temperature=0.8,  # Controls verdict aggregation (0.1=strict, 1.0=lenient)
-    verbose=True
-)
+Each criterion must reference test case data through `{{placeholders}}`: `{{input}}`, `{{actual_output}}`, `{{expected_output}}`, `{{retrieval_context}}`, or any key from `EvalTestCase.extra_fields`. Criteria without placeholders, or with unknown ones, are skipped and reported in `evaluation_log`.
 
-```
-
-**Example with manual criteria:**
 ```python
 metric = CustomEvalMetric(
     model="gpt-4o-mini",
     threshold=0.8,
     name="Child-Friendly Explanation",
-    criteria="Evaluate if explanation is appropriate for a 10-year-old",
-    evaluation_steps=[  # Manual criteria for precise control
-        "Uses simple vocabulary appropriate for 10-year-olds",
-        "Includes relatable analogies or comparisons",
-        "Avoids complex technical jargon",
-        "Explanation is engaging and interesting",
-        "Concept is broken down into understandable parts"
+    evaluation_criteria=[
+        "{{actual_output}} uses vocabulary appropriate for 10-year-olds",
+        "{{actual_output}} includes relatable analogies or comparisons",
+        "{{actual_output}} answers the question asked in {{input}}",
     ],
-    temperature=0.8,
+    strategy="verdict",  # or "direct": one 0-10 score for all criteria together
+    n_runs=1,  # More than 1 repeats the judge call and combines the results
+    aggregation="median",  # "majority", "median" or "mean"; used when n_runs > 1
+    temperature=0.8,  # Controls verdict aggregation (0.1=strict, 1.0=lenient)
     verbose=True
 )
 
 result = await metric.evaluate(test_case)
 ```
+
+**Few-shot examples** show the judge how strictly your team grades (20 at most):
+```python
+from eval_lib import CustomEvalMetric, FewShotExample
+
+metric = CustomEvalMetric(
+    model="gpt-4o-mini",
+    threshold=0.6,
+    name="Helpfulness",
+    evaluation_criteria=["{{actual_output}} directly answers {{input}}"],
+    few_shot_examples=[
+        FewShotExample(
+            input="How do I reset my password?",
+            actual_output="Click 'Forgot password' on the login page.",
+            verdict="pass",
+            reason="Direct and correct",
+        ),
+    ],
+)
+```
+
+**Calibration** compares the judge with human labels and proposes a better configuration. `eval_lib.calibration` provides `agreement` and `threshold_sweep` (no LLM calls), and `improve` and `CalibrationOptimizer` (LLM-assisted). They only propose changes and never apply them. See the [0.8.x entries in the changelog](CHANGELOG.md) for details.
+
+### Deterministic Metrics
+
+These make no LLM calls, so they are free and reproducible.
+
+| Metric | Checks | Main parameters |
+|--------|--------|-----------------|
+| `ExactMatchMetric` | Output equals `expected_output` | `case_sensitive`, `strip_whitespace` |
+| `ContainsMetric` | Output contains keywords | `keywords`, `mode`, `case_sensitive` |
+| `StartsWithMetric` / `EndsWithMetric` | Output prefix or suffix | `prefix` / `suffix`, `case_sensitive` |
+| `RegexMatchMetric` | Output matches a pattern | `pattern`, `full_match` |
+| `JsonSchemaMetric` | Output is JSON that matches a schema | `schema` |
+| `FormatCheckMetric` | Output has a given format | `format_type` (such as `email` or `url`) |
+| `LengthCheckMetric` | Output length is within limits | `min_length`, `max_length`, `unit` |
+| `LanguageDetectionMetric` | Output is in the expected language | `expected_language` |
+| `NonEmptyMetric` | Output is not empty | none |
+
+```python
+from eval_lib import JsonSchemaMetric
+
+metric = JsonSchemaMetric(
+    schema={"type": "object", "required": ["answer"]}
+)
+```
+
+### Vector Metrics
+
+These compare embeddings from OpenAI (`embedding_provider="openai"`, the default) or a local sentence-transformers model (`"local"`).
+
+- **`SemanticSimilarityMetric`**: similarity between the output and `expected_output`
+- **`ReferenceMatchMetric`**: similarity between the output and a list of `references`, combined with `aggregation="max"` or `"mean"`
+
+```python
+from eval_lib import SemanticSimilarityMetric
+
+metric = SemanticSimilarityMetric(threshold=0.7, embedding_provider="local")
+```
+
+### Reliability Metrics
+
+These measure how stable an agent is. They make no LLM calls.
+
+| Metric | Measures | Needs |
+|--------|----------|-------|
+| `OutcomeConsistencyMetric` | Same input gives consistent outputs | `multi_outputs` with 2 or more runs per test case |
+| `LoopDetectionMetric` | Repeated action cycles | `execution_trace` in the test case |
+| `PlanningQualityMetric` | Plan granularity, efficiency and goal alignment | `execution_trace`; `planning_steps` is optional |
+| `ContextDecayMetric` | Loss of context as a conversation grows | `context_facts`, otherwise estimated from `execution_trace` |
+| `CalibrationMetric` | Agent confidence against actual accuracy | `agent_confidence` in the test case |
+| `PromptRobustnessMetric` | Same result for rephrased inputs | `evaluate_group()` on test cases with one `perturbation_group` |
+
+`PerturbationGenerator` creates input variants for robustness tests, and `ReliabilityScoreAggregator` combines metric scores into one reliability profile.
 
 ## Understanding Evaluation Results
 
@@ -737,7 +814,7 @@ metric = CustomEvalMetric(
     model="gpt-4o-mini",
     threshold=0.9,
     name="Factual Accuracy",
-    criteria="Evaluate the factual accuracy of the response",
+    evaluation_criteria=["{{actual_output}} is factually accurate"],
     verbose=True  # Enable beautiful output
 )
 
@@ -881,6 +958,8 @@ metric = TaskSuccessRateMetric(temperature=1.0)
 
 ## LLM Provider Configuration
 
+Models are written as `"provider:model"`; a name without a provider means OpenAI. Apart from Ollama, MLX, Zhipu and custom clients, all providers go through [LiteLLM](https://docs.litellm.ai/docs/providers): use the LiteLLM provider name (`bedrock:...`, `mistral:...`, `groq:...`) and set the environment variables LiteLLM expects for it. The older prefixes `google:`, `qwen:` and `grok:` still work.
+
 ### OpenAI
 ```python
 import os
@@ -896,12 +975,12 @@ response, cost = await chat_complete(
 
 ### Azure OpenAI
 ```python
-os.environ["AZURE_OPENAI_API_KEY"] = "your-api-key"
-os.environ["AZURE_OPENAI_ENDPOINT"] = "https://your-endpoint.openai.azure.com/"
-os.environ["AZURE_OPENAI_DEPLOYMENT"] = "your-deployment-name"
+os.environ["AZURE_API_KEY"] = "your-api-key"
+os.environ["AZURE_API_BASE"] = "https://your-endpoint.openai.azure.com/"
+os.environ["AZURE_API_VERSION"] = "2024-02-01"
 
 response, cost = await chat_complete(
-    "azure:gpt-4o",
+    "azure:your-deployment-name",  # The deployment name, not the model name
     messages=[{"role": "user", "content": "Hello!"}]
 )
 ```
@@ -937,6 +1016,15 @@ response, cost = await chat_complete(
 )
 ```
 
+## Tracing
+
+Set `TRACING_ENABLED=true` and decorate the functions you want to trace:
+```python
+from eval_lib.tracing import trace_llm, trace_step, trace_tool
+```
+
+Integrations in `eval_lib.tracing` cover LangChain, LlamaIndex, CrewAI, AutoGen, Haystack, Semantic Kernel, Claude Agent SDK, smolagents, phidata/Agno, the OpenAI Assistants and Responses APIs, and OpenTelemetry. Each one loads only when you import it and needs its framework installed.
+
 ## Dashboard
 
 The library includes an interactive web dashboard for visualizing evaluation results. All evaluation results are automatically saved to cache and can be viewed in a beautiful web interface.
@@ -955,16 +1043,18 @@ The library includes an interactive web dashboard for visualizing evaluation res
 The dashboard runs as a separate server that you start once and keep running:
 ```bash
 # Start dashboard server (from your project directory)
-eval-lib dashboard
+python -m eval_lib.cli dashboard
 
 # Custom port if 14500 is busy
-eval-lib dashboard --port 8080
+python -m eval_lib.cli dashboard --port 8080
 
 # Custom cache directory
-eval-lib dashboard --cache-dir /path/to/cache
+python -m eval_lib.cli dashboard --cache-dir /path/to/cache
 ```
 
-Once started, the dashboard will be available at `http://localhost:14500`
+Once started, the dashboard will be available at `http://localhost:14500`, and the API Connector at `http://localhost:14500/connector`. The connector uploads a dataset, calls your API for each row, and evaluates the answers without any code.
+
+The server has no login and listens on all network interfaces by default. Add `--host 127.0.0.1` to keep it, and any API keys saved in the connector, on your own machine.
 
 ### Saving Results to Dashboard
 
@@ -1011,7 +1101,7 @@ asyncio.run(evaluate_with_dashboard())
 **Terminal 1 - Start Dashboard (once):**
 ```bash
 cd ~/my_project
-eval-lib dashboard
+python -m eval_lib.cli dashboard
 # Leave this terminal open - dashboard stays running
 ```
 
@@ -1086,19 +1176,19 @@ rm -rf .eval_cache/
 ### CLI Commands
 ```bash
 # Start dashboard with defaults
-eval-lib dashboard
+python -m eval_lib.cli dashboard
 
 # Custom port
-eval-lib dashboard --port 8080
+python -m eval_lib.cli dashboard --port 8080
 
 # Custom cache directory
-eval-lib dashboard --cache-dir /path/to/project/.eval_cache
+python -m eval_lib.cli dashboard --cache-dir /path/to/project/.eval_cache
 
 # Check library version
-eval-lib version
+python -m eval_lib.cli version
 
 # Help
-eval-lib help
+python -m eval_lib.cli help
 ```
 
 ## Custom LLM Providers
@@ -1562,13 +1652,21 @@ print(f"Success rate: {success_rate:.2%}")
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `OPENAI_API_KEY` | OpenAI API key | For OpenAI |
-| `AZURE_OPENAI_API_KEY` | Azure OpenAI API key | For Azure |
-| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI endpoint URL | For Azure |
-| `AZURE_OPENAI_DEPLOYMENT` | Azure deployment name | For Azure |
+| `AZURE_API_KEY` | Azure OpenAI API key | For Azure |
+| `AZURE_API_BASE` | Azure OpenAI endpoint URL | For Azure |
+| `AZURE_API_VERSION` | Azure OpenAI API version | For Azure |
 | `GOOGLE_API_KEY` | Google API key | For Google |
 | `ANTHROPIC_API_KEY` | Anthropic API key | For Anthropic |
-| `OLLAMA_API_KEY` | Ollama API key | For Ollama |
-| `OLLAMA_API_BASE_URL` | Ollama base URL | For Ollama |
+| `OLLAMA_API_KEY` | Ollama API key | No |
+| `OLLAMA_API_BASE_URL` | Ollama base URL | No (default `http://localhost:11434`) |
+| `MLX_API_BASE_URL` | MLX server URL | No (default `http://localhost:8899/v1`) |
+| `ZHIPU_API_KEY` | Zhipu GLM API key | For Zhipu |
+| `TRACING_ENABLED` | Set to `true` to turn tracing on | No |
+| `TRACING_SINK` | Where traces go, such as `http` or `file` | No (default `http`) |
+| `TRACING_URL` | Trace collector URL | For the `http` sink |
+| `TRACING_SINK_PATH` | Trace file path | No (default `traces.jsonl`) |
+| `TRACING_API_KEY` | Trace collector API key | No |
+| `TRACING_PROJECT` | Project name for traces | No (default `default`) |
 
 ## Contributing
 

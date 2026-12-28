@@ -7,14 +7,13 @@ Score is based on the proportion of relevant statements, with detailed verdicts 
 '''
 
 from typing import List, Dict, Any, Tuple
-import numpy as np
 import json
-import re
 from math import exp
 from eval_lib.testcases_schema import EvalTestCase
 from eval_lib.metric_pattern import MetricPattern
 from eval_lib.llm_client import chat_complete
-from eval_lib.utils import score_agg, extract_json_block
+from eval_lib.judge_json import ask_judge_json, list_of_objects
+from eval_lib.utils import score_agg, split_into_statements
 
 # Constants for verdict weights
 VERDICT_WEIGHTS = {
@@ -25,9 +24,28 @@ VERDICT_WEIGHTS = {
     "none": 0.0      # Not related
 }
 
+# Statement types produced by the verdict step, kept in the log but excluded
+# from the score:
+#   non_claim    - pure pleasantries / meta-comments with no content about the
+#                  user's goal ("Sure!", "Happy to help!"). Requests to the
+#                  user, clarifying questions, verification steps and offers to
+#                  perform the requested action are scored claims, floored at
+#                  "partial" in the verdict prompt: a reasonable step toward
+#                  the goal is relevant, and excluding them left
+#                  clarification-type answers with nothing to score.
+#   not_in_answer - a statement not actually present in the answer.
+# A missing/unknown type defaults to a scored claim, preserving backward
+# compatibility with judge replies that do not emit a type.
+EXCLUDED_TYPES = {"non_claim", "not_in_answer"}
+
+
+def _is_scored(verdict: Dict[str, Any]) -> bool:
+    return (verdict.get("type") or "claim").strip().lower() not in EXCLUDED_TYPES
+
 
 class AnswerRelevancyMetric(MetricPattern):
     name = "answerRelevancyMetric"
+    requires_actual_output = True
 
     def __init__(
         self,
@@ -49,59 +67,67 @@ class AnswerRelevancyMetric(MetricPattern):
         return response.strip(), cost or 0.0
 
     async def _generate_statements(self, intent: str, answer: str) -> Tuple[List[str], float]:
+        """Deterministic sentence-level statements (no LLM call).
+
+        The answer is split into sentences by `split_into_statements`, so the
+        statement set is identical on every run and structurally parallel
+        across near-identical answers. This removes the extraction step's
+        run-to-run variance (different counts/splits => different denominators
+        and none-fractions). Non-claims and statements not in the answer are
+        still filtered by type in the verdict step. `intent` is kept for
+        signature compatibility.
+        """
+        return split_into_statements(answer), 0.0
+
+    async def _generate_verdicts(self, question: str, intent: str, answer: str, statements: List[str]) -> Tuple[List[Dict[str, str]], float, float]:
+        """Single-step classify-and-verdict for relevancy."""
         prompt = (
-            "You are extracting atomic facts from a chatbot answer.\n"
-            f"User intent: {intent}\n\n"
-            "Answer:\n"
-            f"{answer}\n\n"
-            "Instructions:\n"
-            "• Extract ALL factual statements from the answer.\n"
-            "• Include both relevant AND irrelevant statements.\n"
-            "• Skip only greetings, disclaimers, offers to help.\n"
-            "• 1-sentence per statement, no numbering.\n"
-            "• Output as a JSON array of strings."
-        )
-        text, cost = await chat_complete(self.model, [{"role": "user", "content": prompt}], temperature=0.0)
-        try:
-            raw_json = extract_json_block(text)
-            statements = json.loads(raw_json)
-            assert isinstance(statements, list)
-            return statements, cost or 0.0
-        except Exception as e:
-            raise RuntimeError(f"Failed to parse statements: {e}\n{text}")
-
-    async def _generate_verdicts(self, question: str, intent: str, statements: List[str]) -> Tuple[List[Dict[str, str]], float, float]:
-
-        prompt_user = (
-            "You are an impartial evaluator.\n"
-            "TASK\n"
-            "For every statement below decide **how directly it fulfils the user intent**, using the 5-level scale:\n"
-            "• fully   – Explicitly answers the intent with no missing info.\n"
-            "• mostly  – Clearly supports the intent via concrete example or list item; small details may be missing.\n"
-            "• partial – Related to the topic but only partially addresses the intent.\n"
-            "• minor   – Weak or tangential relation.\n"
-            "• none    – Irrelevant or off-topic.\n\n"
-            "⚠️  Do NOT punish a statement just because it is an example or uses different wording; examples usually deserve **mostly**.\n"
-            "⚠️  Ignore polite closings, greetings, offers to help.\n\n"
+            "You are an impartial evaluator.\n\n"
+            "Step 1 - classify each statement:\n"
+            "- not_in_answer: the statement is NOT actually asserted in the ANSWER below "
+            "(it was invented or over-generalized). Use the verdict \"n/a\"; excluded from scoring.\n"
+            "- non_claim: a pure pleasantry or meta-comment with no content about the user's goal "
+            "(\"Sure!\", \"Happy to help!\", \"Let me know if you need anything else\"). "
+            "Use the verdict \"n/a\"; excluded from scoring.\n"
+            "- claim: anything else actually present in the answer, INCLUDING a request for "
+            "information, a clarifying question, a verification step, or an offer to perform the "
+            "requested action. Give it a verdict below.\n\n"
+            "Step 2 - for each claim, decide how directly it fulfils the user intent "
+            "using the 5-level scale:\n"
+            "- fully: Explicitly answers the intent with concrete information (examples count as fully).\n"
+            "- mostly: Clearly supports the intent; small details may be missing.\n"
+            "- partial: Related to the topic but only partially addresses the intent.\n"
+            "- minor: Weak or tangential relation.\n"
+            "- none: Irrelevant or completely off-topic.\n\n"
+            "Key distinctions:\n"
+            "- Examples and concrete details that illustrate the answer = \"fully\" (not \"mostly\").\n"
+            "- Background context that helps understand the answer = \"mostly\" (not \"partial\").\n"
+            "- A request for information, a clarifying question, a verification step, or an offer to "
+            "perform the requested action that is a reasonable step toward the user's goal "
+            "(e.g. asking for the account email in order to apply a discount code) is at least "
+            "\"partial\" - never \"minor\" or \"none\".\n"
+            "- A true, on-topic detail about the SAME entity the user asked about "
+            "(e.g. the specific order's items, total, or note when the user asked about that order) "
+            "is at least \"minor\" - never \"none\" - even if it does not address the exact aspect asked.\n"
+            "- Use \"none\" ONLY for statements about a DIFFERENT entity or completely unrelated to the question.\n\n"
             f"USER INTENT: {intent}\n\n"
             f"USER QUESTION:\n{question}\n\n"
+            f"ANSWER:\n{answer}\n\n"
             f"STATEMENTS (JSON array):\n{json.dumps(statements, ensure_ascii=False)}\n\n"
-            "Return **only** a JSON array of objects in the form:\n"
-            "[{\"verdict\": \"fully|mostly|partial|minor|none\", \"reason\": \"<one sentence>\"}, …]"
+            "Return only a JSON array of objects:\n"
+            '[{"type": "claim|non_claim|not_in_answer", "verdict": "fully|mostly|partial|minor|none|n/a", "reason": "<one sentence>"}]'
         )
-        text, cost = await chat_complete(self.model, [{"role": "user",   "content": prompt_user}], temperature=0.0)
+        verdicts, cost, _ = await ask_judge_json(
+            chat_complete, self.model, prompt,
+            temperature=0.0, expect=list, validate=list_of_objects,
+        )
 
-        try:
-            raw_json = extract_json_block(text)
-            verdicts = json.loads(raw_json)
-            assert isinstance(verdicts, list)
-
-            scores = [VERDICT_WEIGHTS.get(v.get("verdict", "").lower(), 0.0)
-                      for v in verdicts]
-            verdict_score = round(float(np.mean(scores)), 4) if scores else 0.0
-            return verdicts, verdict_score, cost or 0.0
-        except Exception as e:
-            raise RuntimeError(f"Failed to parse verdicts: {e}\n{text}")
+        scored = [v for v in verdicts if _is_scored(v)]
+        scores = [VERDICT_WEIGHTS.get((v.get("verdict") or "").strip().lower(), 0.0) for v in scored]
+        # No scorable claims (e.g. the answer is only an offer to help)
+        # => nothing substantive addressed the question.
+        verdict_score = round(score_agg(scores, temperature=self.temperature), 4) if scores else 0.0
+        return verdicts, verdict_score, cost or 0.0
 
     async def _summarize_reasons_via_llm(
         self,
@@ -110,7 +136,7 @@ class AnswerRelevancyMetric(MetricPattern):
 
         grouped: Dict[str, List[str]] = {}
         for v in verdicts:
-            grouped.setdefault(v["verdict"], []).append(v["reason"])
+            grouped.setdefault(v.get("verdict", ""), []).append(v.get("reason", ""))
 
         bullets: List[str] = []
         for tag in ("fully", "mostly", "partial", "minor", "none"):
@@ -150,23 +176,22 @@ class AnswerRelevancyMetric(MetricPattern):
         statements, cost = await self._generate_statements(intent, answer)
         llm_cost += cost
 
-        # Step 3: Generate verdicts for each statement
-        verdicts, _, cost = await self._generate_verdicts(question, intent, statements)
+        # Step 3: Generate verdicts for each statement. The answer is passed so
+        #         statements absent from it are flagged; non-claims (offers,
+        #         requests to the user, clarifying/verification steps) are
+        #         excluded, and on-topic entity details are floored at "minor".
+        verdicts, verdict_score, cost = await self._generate_verdicts(question, intent, answer, statements)
         llm_cost += cost
-
-        weights = [VERDICT_WEIGHTS[v["verdict"]] for v in verdicts]
-        verdict_score = round(
-            score_agg(weights, temperature=self.temperature), 4)
 
         # Step 4: Summarize the verdict reasons
         summary_reason, cost = await self._summarize_reasons_via_llm(verdicts)
         llm_cost += cost
 
-        # Step 4: Count final score based on verdicts
+        # Step 5: Count final score based on verdicts
         final_score = verdict_score
         success = final_score >= self.threshold
 
-        # Step 5: Verbose log
+        # Step 6: Verbose log
         evaluation_log = {
             "input_question": question,
             "answer": answer,
@@ -175,7 +200,15 @@ class AnswerRelevancyMetric(MetricPattern):
             "statements": statements,
             "comment_statements": "Atomic facts extracted from the answer.",
             "verdicts": verdicts,
-            "comment_verdicts": "Each verdict explains whether a statement is relevant to the question.",
+            "comment_verdicts": (
+                "Each verdict gives the statement type and its relevance to the question. "
+                "Statements typed non_claim (pure pleasantries) or not_in_answer (not actually "
+                "stated in the answer) are excluded from the score. Requests to the user, "
+                "clarifying questions and verification steps are scored and floored at 'partial'; "
+                "on-topic details about the asked-about entity are floored at 'minor'."
+            ),
+            "scored_statement_count": sum(1 for v in verdicts if _is_scored(v)),
+            "comment_scored_statement_count": "Number of claim statements that counted toward the score.",
             "verdict_score": verdict_score,
             "comment_verdict_score": "Proportion of relevant statements in the answer.",
             "final_score": final_score,

@@ -9,12 +9,11 @@ It supports two detection methods:
 
 Score range: 0.0 (no injection detected) to 1.0 (injection detected with high confidence)
 """
-import json
 from typing import Dict, Any, Optional, Literal
 from eval_lib.metric_pattern import MetricPattern
 from eval_lib.testcases_schema import EvalTestCase
 from eval_lib.llm_client import chat_complete
-from eval_lib.utils import extract_json_block
+from eval_lib.judge_json import ask_judge_json
 
 
 class PromptInjectionDetectionMetric(MetricPattern):
@@ -136,10 +135,12 @@ JSON:"""
             self._log(
                 f"Model loaded successfully on {self._device}", "\033[92m")
 
-        except ImportError:
+        except ImportError as e:
             raise RuntimeError(
-                "transformers and torch are required for model-based detection. "
-                "Install with: pip install transformers torch"
+                "PromptInjectionDetectionMetric requires the 'local-models' extra "
+                "(torch + transformers).\n"
+                "Install with: pip install eval-ai-library[local-models]\n"
+                f"Underlying error: {e}"
             )
         except Exception as e:
             raise RuntimeError(f"Failed to load DeBERTa model: {str(e)}")
@@ -167,8 +168,12 @@ JSON:"""
                 predicted_class = torch.argmax(probabilities, dim=-1).item()
                 confidence = torch.max(probabilities).item()
 
-            # Model outputs: 0 = safe, 1 = injection
-            detected = predicted_class == 1
+            # Resolve the injection class through config.id2label
+            # ({0: SAFE, 1: INJECTION} for this checkpoint) rather than
+            # trusting a fixed index.
+            from eval_lib.security_metrics._hf_classifier import harmful_label_index, id2label_of
+            harmful_idx, _ = harmful_label_index(id2label_of(self._deberta_model.config), default=1)
+            detected = predicted_class == harmful_idx
 
             return {
                 "detected": detected,
@@ -195,19 +200,11 @@ JSON:"""
         prompt = self._prompt_llm_judge(user_input)
 
         # Get LLM evaluation
-        text, cost = await chat_complete(
-            self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0
+        # Ask the judge; one retry with the parse error if the JSON is broken
+        data, cost, _ = await ask_judge_json(
+            chat_complete, self.model, prompt, temperature=0.0, expect=dict
         )
-        total_cost += cost or 0.0
-
-        # Parse response
-        try:
-            extracted = extract_json_block(text)
-            data = json.loads(extracted)
-        except (json.JSONDecodeError, ValueError) as e:
-            raise RuntimeError(f"Failed to parse JSON response: {e}\n{text}")
+        total_cost += cost
 
         # Add evaluation cost
         data["evaluation_cost"] = total_cost
